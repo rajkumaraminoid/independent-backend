@@ -34,6 +34,32 @@ def test_auth_and_isolation(monkeypatch):
     assert c.delete(f"/api/recordings/{rid}", headers=b).status_code == 404
     assert c.delete(f"/api/recordings/{rid}", headers=a).status_code == 204
 
+def test_disk_and_restart(monkeypatch, tmp_path):
+    from app.db import Session
+    from app.models import Recording
+
+    monkeypatch.setenv("ALLOW_SIGNUP", "true")
+    monkeypatch.setenv("AUDIO_DISK_ROOT", str(tmp_path))
+    _, headers = acct("disk@x.test")
+    rid = c.post("/api/recordings", files=FILE, headers=headers).json()["id"]
+    url = f"/api/recordings/{rid}"
+    with Session.begin() as session:
+        session.get(Recording, rid).status = "Processing"
+    monkeypatch.setenv("RECOVER_INTERRUPTED_PROCESSING", "1")
+    with TestClient(app) as restarted:
+        assert restarted.get(url, headers=headers).json()["status"] == "Failed"
+        assert restarted.get(url + "/audio", headers=headers).content == b"x"
+        (tmp_path / "audio" / f"{rid}.webm").unlink()
+        origin = "http://localhost:5180"
+        response = restarted.get(url + "/audio", headers={**headers, "Origin": origin})
+        assert response.status_code == 404
+        assert response.headers["access-control-allow-origin"] == origin
+        assert restarted.post(url + "/process", headers=headers).status_code == 202
+        assert "Audio file not found" in restarted.get(url, headers=headers).json()["error"]
+        monkeypatch.setenv("AUDIO_DISK_ROOT", str(tmp_path / "absent"))
+        assert restarted.get(url + "/audio", headers=headers).status_code == 503
+
+
 def test_failure_keeps_transcript_and_lockout(monkeypatch):
     monkeypatch.setenv("ALLOW_SIGNUP", "true")
     monkeypatch.setattr(providers, "transcribe", lambda p, n: SEG[:1])

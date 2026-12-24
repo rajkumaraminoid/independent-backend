@@ -1,4 +1,6 @@
 import json
+import logging
+from contextlib import asynccontextmanager
 import os
 import time
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
@@ -6,14 +8,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 
 from . import exports, grounding, providers, security as sec, speaker_id
 from .audit import log_audit
 from .db import Session
 from .models import ActionItem, AuditLog, OrgSetting, Recording, Segment, SpeakerName, Summary, User, VoiceProfile, VoiceProfileSample
-from .storage import LocalStorage, get_storage
+from .storage import AudioMissing, LocalStorage, StorageError, get_storage
+
+logger = logging.getLogger("uvicorn.error")
+MISSING_AUDIO = "Audio file not found. Restore the original file or upload a new recording."
 
 TYPES = {
     "audio/webm": ".webm",
@@ -43,7 +48,20 @@ VALID_SECTIONS = {
     "speakerSummaries",
 }
 
-app = FastAPI(title="MeetNote API")
+@asynccontextmanager
+async def lifespan(app):
+    # Only safe when this process is the sole worker using the database.
+    if os.getenv("RECOVER_INTERRUPTED_PROCESSING") == "1":
+        with Session.begin() as session:
+            result = session.execute(
+                update(Recording).where(Recording.status == "Processing")
+                .values(status="Failed", error="Processing interrupted by restart. Please retry.")
+            )
+            logger.info("Interrupted recordings marked failed: %s", result.rowcount)
+    yield
+
+
+app = FastAPI(title="MeetNote API", lifespan=lifespan)
 @app.api_route("/", methods=["GET", "HEAD"])
 def root():
     return {"message": "MeetNote API is running"}
@@ -55,7 +73,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[os.environ.get("CORS_ORIGIN", "http://localhost:5180")],
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "Range"],
 )
 
 
@@ -689,7 +707,11 @@ def upload(
     s.add(r)
     s.flush()
     r.audio = r.id + ext
-    get_storage().save(r.audio, data)
+    try:
+        get_storage().save(r.audio, data)
+    except (StorageError, OSError, NotImplementedError) as exc:
+        logger.exception("Audio upload failed for %s", r.id)
+        raise HTTPException(503, "Audio storage unavailable") from exc
     log_audit(s, "recording.upload", user=u, target_type="recording", target_id=r.id, ip=client_ip(req))
     s.commit()
     return {"id": r.id}
@@ -721,11 +743,13 @@ def sync_action_items(s, r: Recording, verified_summary: dict) -> None:
 
 
 def run(rid, reprocess: bool = False):
-    storage = get_storage()
     with Session() as s:
         r = s.get(Recording, rid)
+        if r is None:
+            return
         try:
             if reprocess or not r.segments:
+                storage = get_storage()
                 with storage.as_local_file(r.audio) as audio_path:
                     ns = None if reprocess else (r.num_speakers if r.num_speakers and r.num_speakers > 0 else None)
                     try:
@@ -811,10 +835,18 @@ def run(rid, reprocess: bool = False):
                 r.summary = Summary(data=data, model=os.environ.get("GEMINI_MODEL", ""))
             sync_action_items(s, r, data)
             r.status, r.error = "Done", None
+            s.commit()
+            return
+        except AudioMissing:
+            error = MISSING_AUDIO
         except providers.ProviderError as e:
-            r.status, r.error = "Failed", str(e)
+            error = str(e)
         except Exception as e:
-            r.status, r.error = "Failed", f"Unexpected error ({type(e).__name__})."
+            logger.exception("Processing failed for %s", rid)
+            error = f"Unexpected error ({type(e).__name__})."
+        s.rollback()
+        s.execute(update(Recording).where(Recording.id == rid, Recording.status == "Processing")
+                  .values(status="Failed", error=error))
         s.commit()
 
 
@@ -934,10 +966,18 @@ def one(rid: str, u=Depends(user), s=Depends(db)):
 @app.get("/api/recordings/{rid}/audio")
 def audio(rid: str, u=Depends(user), s=Depends(db)):
     r = own(s, rid, u)
-    storage = get_storage()
-    if isinstance(storage, LocalStorage):
-        return FileResponse(storage._resolve(r.audio))
-    return Response(content=storage.read(r.audio), media_type="application/octet-stream")
+    try:
+        storage = get_storage()
+        if isinstance(storage, LocalStorage):
+            with storage.as_local_file(r.audio) as path:
+                return FileResponse(path, stat_result=path.stat())
+        return Response(content=storage.read(r.audio), media_type="application/octet-stream")
+    except (AudioMissing, FileNotFoundError) as exc:
+        logger.warning("Missing recording audio rid=%s key=%r", rid, r.audio)
+        raise HTTPException(404, MISSING_AUDIO) from exc
+    except (StorageError, OSError, NotImplementedError) as exc:
+        logger.exception("Audio playback failed for %s", rid)
+        raise HTTPException(503, "Audio storage unavailable") from exc
 
 
 @app.patch("/api/recordings/{rid}/segments")

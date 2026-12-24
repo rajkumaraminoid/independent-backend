@@ -13,6 +13,10 @@ class StorageError(Exception):
     pass
 
 
+class AudioMissing(StorageError):
+    pass
+
+
 class StorageBackend(ABC):
     """Abstract object storage interface for audio and meeting assets."""
 
@@ -46,6 +50,8 @@ class LocalStorage(StorageBackend):
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
     def _resolve(self, key: str) -> pathlib.Path:
+        if not key or key in (".", "..") or any(c in key for c in "/\\:\x00"):
+            raise AudioMissing("Invalid audio filename")
         clean = key.lstrip("/\\")
         target = (self.base_dir / clean).resolve()
         if target != self.base_dir and self.base_dir not in target.parents:
@@ -58,13 +64,11 @@ class LocalStorage(StorageBackend):
         target.write_bytes(data)
 
     def read(self, key: str) -> bytes:
-        target = self._resolve(key)
-        if not target.exists():
-            raise StorageError("File not found")
-        return target.read_bytes()
+        with self.as_local_file(key) as path:
+            return path.read_bytes()
 
     def exists(self, key: str) -> bool:
-        return self._resolve(key).exists()
+        return self._resolve(key).is_file()
 
     def delete(self, key: str) -> None:
         target = self._resolve(key)
@@ -82,8 +86,8 @@ class LocalStorage(StorageBackend):
     @contextmanager
     def as_local_file(self, key: str) -> Iterator[pathlib.Path]:
         target = self._resolve(key)
-        if not target.exists():
-            raise StorageError("File not found")
+        if not target.is_file():
+            raise AudioMissing("File not found")
         yield target
 
 
@@ -119,6 +123,12 @@ class S3Storage(StorageBackend):
 def get_storage() -> StorageBackend:
     backend = os.environ.get("STORAGE_BACKEND", "local").strip().lower()
     if backend == "local":
+        mount = os.getenv("AUDIO_DISK_ROOT", "").strip()
+        if mount:
+            root = pathlib.Path(mount)
+            if not root.is_absolute() or not root.is_dir():
+                raise StorageError("Audio disk root unavailable")
+            return LocalStorage(root / "audio")
         return LocalStorage(DATA / "audio")
     if backend == "s3":
         return S3Storage(
