@@ -44,6 +44,13 @@ VALID_SECTIONS = {
 }
 
 app = FastAPI(title="MeetNote API")
+@app.api_route("/", methods=["GET", "HEAD"])
+def root():
+    return {"message": "MeetNote API is running"}
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok"}
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[os.environ.get("CORS_ORIGIN", "http://localhost:5180")],
